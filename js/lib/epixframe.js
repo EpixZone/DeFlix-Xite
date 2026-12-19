@@ -31,35 +31,6 @@
     return bare + sep + 'ajax_key=' + encodeURIComponent(key) + hash;
   }
 
-  // Match the node's wrapper routes. The inner sandbox can have a null
-  // security origin, so derive the host from its URL, not window.origin.
-  function wrapperOrigins(location) {
-    const url = new URL(location.href);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return [];
-
-    // Firefox also supports bare addresses. A loopback wrapper can use any
-    // of the node's three listener aliases on the content server's port.
-    const content = /^([^.]+)\.content\.epix$/.exec(url.hostname);
-    let hosts;
-    if (content) {
-      const label = content[1];
-      hosts = [label + '.epix'];
-      if (label.startsWith('epix1') && label.length > 20) hosts.push(label);
-    } else if (/^epix-epix1[a-z0-9]+\.localhost$/.test(url.hostname)) {
-      hosts = ['127.0.0.1', 'localhost', '[::1]'];
-    } else {
-      return [url.origin];
-    }
-
-    // Gecko may omit ancestorOrigins and the referrer policy can hide the parent.
-    const aliases = hosts.map(host => {
-      url.hostname = host;
-      return url.origin;
-    });
-    const parentOrigin = location.ancestorOrigins?.[0];
-    return aliases.includes(parentOrigin) ? [parentOrigin] : aliases;
-  }
-
   class EpixFrame {
     _target = null;
     _nextId = 1;
@@ -646,11 +617,40 @@
       return match ? match[1] : null;
     }
 
+    // Match the node's wrapper routes. The inner sandbox can have a null
+    // security origin, so derive the host from its URL, not window.origin.
+    static #wrapperOrigins(location) {
+      const url = new URL(location.href);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return [];
+
+      // Firefox also supports bare addresses. A loopback wrapper can use any
+      // of the node's three listener aliases on the content server's port.
+      const content = /^([^.]+)\.content\.epix$/.exec(url.hostname);
+      let hosts;
+      if (content) {
+        const label = content[1];
+        hosts = [label + '.epix'];
+        if (label.startsWith('epix1') && label.length > 20) hosts.push(label);
+      } else if (/^epix-epix1[a-z0-9]+\.localhost$/.test(url.hostname)) {
+        hosts = ['127.0.0.1', 'localhost', '[::1]'];
+      } else {
+        return [url.origin];
+      }
+
+      // Gecko may omit ancestorOrigins and the referrer policy can hide the parent.
+      const aliases = hosts.map(host => {
+        url.hostname = host;
+        return url.origin;
+      });
+      const parentOrigin = location.ancestorOrigins?.[0];
+      return aliases.includes(parentOrigin) ? [parentOrigin] : aliases;
+    }
+
     _connect() {
       this._target = window.parent;
       this.target = this._target; // CoffeeScript compat
 
-      this._wrapperOrigins = wrapperOrigins(window.location);
+      this._wrapperOrigins = EpixFrame.#wrapperOrigins(window.location);
       window.addEventListener('message', event => {
         if (event.source !== this._target || !this._wrapperOrigins.includes(event.origin)) return;
         if (this._wrapperOrigins.length > 1) this._wrapperOrigins = [event.origin];
