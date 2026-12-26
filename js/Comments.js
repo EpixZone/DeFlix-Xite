@@ -17,7 +17,7 @@
       this.reply_to = null;      // comment_uri being replied to
       this.draft = "";
       this.reply_draft = "";
-      this.submitting = false;
+      this.submitting = null;
       this.collapsed = {};       // comment_uri -> true
       this.handleSort = this.handleSort.bind(this);
       this.handleDraft = this.handleDraft.bind(this);
@@ -43,7 +43,7 @@
       this.reply_to = null;
       this.draft = "";
       this.reply_draft = "";
-      this.submitting = false;
+      this.submitting = null;
       return true;
     }
 
@@ -140,16 +140,19 @@
       const submission = { video: this.video_id, reply: this.reply_to };
       this.submitting = submission;
       Page.projector.scheduleRender();
-      Page.user.comment(submission.video, body, submission.reply, (ok) => {
-        if (this.submitting !== submission) return;
-        this.submitting = false;
-        if (ok && this.reply_to === submission.reply) {
-          if (submission.reply) this.handleCancelReply();
-          else this.draft = "";
-        }
-        Page.projector.scheduleRender();
-      });
+      Page.user.comment(submission.video, body, submission.reply, ok => this.finishSubmission(submission, ok));
       return false;
+    }
+
+    finishSubmission(submission, ok) {
+      // A different film may already have its own draft or pending comment.
+      if (this.submitting !== submission) return;
+      this.submitting = null;
+      if (ok && this.reply_to === submission.reply) {
+        if (submission.reply) this.handleCancelReply();
+        else this.draft = "";
+      }
+      Page.projector.scheduleRender();
     }
 
     handleLike(e) {

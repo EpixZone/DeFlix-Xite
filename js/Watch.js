@@ -94,7 +94,7 @@
     // The other episodes of this film's series, so the page can offer the next
     // one without making the viewer go back to the series.
     loadSiblings() {
-      const series = this.video && this.video.series_id;
+      const series = this.video?.series_id;
       if (series === this.siblingSeries) return;
       this.siblingSeries = series;
       this.siblings = [];

@@ -240,3 +240,31 @@ test("a local write refreshes its thread without a file event", async t => {
   assert.equal(await frame.locator(".comment-input").inputValue(), "");
   assert.equal(await frame.locator(".comment").count(), 1);
 });
+
+test("a delayed comment response cannot clear another film's submission", async t => {
+  const { db, frame, page } = await fixture(t, "Watch/one");
+  db.exec("INSERT INTO video(video_id,title,category) VALUES ('two','Second film','Drama')");
+  const input = frame.locator(".comment-input");
+  const submit = frame.getByRole("button", { name: "Comment", exact: true });
+  await input.waitFor();
+  await frame.evaluate(() => {
+    window.submissions = [];
+    Page.user.comment = (video, body, reply, done) => submissions.push(done);
+  });
+  await input.fill("First film");
+  await submit.click();
+  await page.evaluate(() => go("Watch/two"));
+  await frame.locator(".watch-title").filter({ hasText: "Second film" }).waitFor();
+  await input.fill("Second film");
+  await submit.click();
+  await frame.locator(".comment-input:disabled").waitFor();
+  await frame.evaluate(() => {
+    submissions[0](true);
+    return new Promise(resolve => requestAnimationFrame(() => resolve()));
+  });
+  assert.equal(await input.inputValue(), "Second film");
+  assert.equal(await input.isDisabled(), true);
+  await frame.evaluate(() => submissions[1](true));
+  await frame.waitForFunction(() => !document.querySelector(".comment-input").disabled);
+  assert.equal(await input.inputValue(), "");
+});
