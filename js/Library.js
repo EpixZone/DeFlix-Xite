@@ -1,9 +1,7 @@
 // The landing view: a row per category, most liked leading the page.
 //
-// One SQL pass per row builds the whole page, so a library of a thousand films
-// costs about what a dozen did. A series occupies a single card in its row
-// rather than one card per episode, which is what stops a twelve-chapter
-// serial filling the screen on its own.
+// One subscription covers the landing page. A series occupies one card
+// in each row, regardless of the number of episodes it contains.
 
 (function () {
   var ROW_SIZE = 18;          // cards per row; the row scrolls sideways
@@ -23,8 +21,9 @@
 
     // Ranked by likes with ratings weighted by how many people voted, so one
     // five-star vote cannot outrank a well-liked film.
-    rowQuery(where, limit) {
-      return `
+    rowQuery() {
+      const order = "(likes * 2 + COALESCE(stars, 0) * votes) DESC, date_added DESC, video_id";
+      const films = `
         SELECT video.video_id, video.title, video.year, video.category,
          video.series, video.series_id, video.episode, video.poster,
          video.duration, video.size, video.studio, video.date_added,
@@ -32,61 +31,58 @@
          (SELECT COUNT(*) FROM comment WHERE comment.video_id = video.video_id) AS comments,
          (SELECT AVG(stars) FROM rating WHERE rating.key = video.video_id) AS stars,
          (SELECT COUNT(*) FROM rating WHERE rating.key = video.video_id) AS votes
-        FROM video
-        WHERE ${where}
-        ORDER BY (likes * 2 + COALESCE(stars, 0) * votes) DESC, date_added DESC
-        LIMIT ${limit}
-      `;
+        FROM video`;
+      if (this.search) {
+        return `${films}
+          WHERE video.title LIKE :q OR video.description LIKE :q OR video.studio LIKE :q
+             OR video.series LIKE :q
+          ORDER BY ${order} LIMIT 60`;
+      }
+      // The global top N must also be in their own category's top N. Rank
+      // once per category and order the surviving candidates globally.
+      return `
+        SELECT * FROM (
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY category ORDER BY ${order}) AS slot
+          FROM (${films})
+        ) WHERE slot <= ${ROW_FETCH} ORDER BY ${order}`;
     }
 
-    update(cb) {
-      var jobs = [{
-        key: "top",
-        title: _("Most liked"),
-        link: null,
-        query: this.rowQuery("1 = 1", ROW_FETCH)
-      }];
-      (Page.index.categories || []).forEach((c) => {
-        jobs.push({
-          key: c.slug,
-          title: c.name,
-          count: c.count,
-          link: "?Category/" + encodeURIComponent(c.name),
-          query: this.rowQuery("video.category = '" + c.name.replace(/'/g, "''") + "'", ROW_FETCH)
-        });
+    update() {
+      const params = this.search ? { q: "%" + this.search.trim() + "%" } : {};
+      Page.watchRows("main", this.rowQuery(), params, (films) => {
+        if (this.search) {
+          this.results = collapse(films);
+        } else {
+          this.setRows(films);
+        }
+        Page.projector.scheduleRender();
       });
+    }
 
-      var pending = jobs.length;
-      var out = new Array(jobs.length);
-      jobs.forEach((job, i) => {
-        Page.cmd("dbQuery", [job.query, {}], (res) => {
-          out[i] = Object.assign({}, job, {
-            items: collapse(Page.rows(res)).slice(0, ROW_SIZE)
-          });
-          if (--pending === 0) {
-            this.rows = out.filter((r) => r && r.items.length);
-            var series = this.seriesRow();
-            if (series) this.rows.splice(1, 0, series);
-            this.leadRow();
-            this.loaded = true;
-            // Every film row empty while the index promises films (or has
-            // not landed itself) is a node still ingesting the catalogue
-            // after a clone, not an empty library. Keep polling so the rows
-            // appear as the db fills, and say what is happening meanwhile.
-            var no_films = !out.some((r) => r && r.items.length);
-            this.indexing = no_films &&
-              (!!Page.db_error || !Page.index_loaded || Page.index.total > 0);
-            if (this.indexing && !this.retry_timer) {
-              this.retry_timer = setTimeout(() => {
-                this.retry_timer = null;
-                this.update();
-              }, 3000);
-            }
-            Page.projector.scheduleRender();
-            if (cb) cb();
-          }
+    setRows(films) {
+      const rowItems = (rows) => collapse(rows).slice(0, ROW_SIZE);
+      this.rows = [];
+      if (films.length) {
+        this.rows.push({
+          key: "top", title: _("Most liked"),
+          items: rowItems(films.slice(0, ROW_FETCH))
         });
-      });
+      }
+      const series = this.seriesRow();
+      if (series) this.rows.push(series);
+      for (const c of Page.index.categories || []) {
+        const items = rowItems(films.filter((film) => film.category === c.name));
+        if (items.length) {
+          this.rows.push({
+            key: c.slug, title: c.name, count: c.count, items,
+            link: "?Category/" + encodeURIComponent(c.name)
+          });
+        }
+      }
+      this.leadRow();
+      this.loaded = true;
+      this.indexing = !films.length && (!Page.index_loaded || Page.index.total > 0);
+      if (this.indexing) Page.retryIndexing();
     }
 
     // The series, straight from the index. Ranked by episode count, so the
@@ -148,27 +144,19 @@
     }
 
     handleSearch(e) {
-      this.search = e.target.value.trim();
-      if (!this.search) {
-        this.results = [];
-        Page.projector.scheduleRender();
-        return;
-      }
-      RateLimit(300, () => {
-        if (!this.search) return;
-        var q = this.rowQuery(
-          "(video.title LIKE :q OR video.description LIKE :q OR video.studio LIKE :q" +
-          " OR video.series LIKE :q)", 60);
-        Page.cmd("dbQuery", [q, { q: "%" + this.search + "%" }], (res) => {
-          this.results = collapse(Page.rows(res));
-          Page.projector.scheduleRender();
-        });
-      });
+      this.search = e.target.value;
+      clearTimeout(this.search_timer);
+      // Drop the previous text's watch now, before debouncing the new query.
+      Page.stopQuery("main");
+      if (!this.search.trim()) return this.handleClearSearch();
+      this.search_timer = setTimeout(() => this.update(), 300);
     }
 
     handleClearSearch() {
+      clearTimeout(this.search_timer);
       this.search = "";
       this.results = [];
+      this.update();
       Page.projector.scheduleRender();
       return false;
     }

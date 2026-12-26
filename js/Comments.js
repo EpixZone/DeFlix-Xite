@@ -39,12 +39,15 @@
       this.rows = [];
       this.tree = [];
       this.loaded = false;
+      this.total = 0;
       this.reply_to = null;
       this.draft = "";
+      this.reply_draft = "";
+      this.submitting = false;
       return true;
     }
 
-    update(cb) {
+    update() {
       if (!this.video_id) return;
       var query = `
         SELECT comment.comment_id, comment.body, comment.date_added, comment.reply_to,
@@ -57,9 +60,8 @@
         WHERE comment.video_id = :video_id
         ORDER BY comment.date_added ASC
       `;
-      Page.cmd("dbQuery", [query, { video_id: this.video_id }], (res) => {
-        var rows = Page.rows(res);
-        this.rows = rows || [];
+      Page.watchRows("comments", query, { video_id: this.video_id }, (rows) => {
+        this.rows = rows;
         this.total = this.rows.length;
         this.tree = this.buildTree(this.rows);
         this.loaded = true;
@@ -69,8 +71,7 @@
         Page.resolveXids(this.rows.map((r) => r.directory), (found) => {
           if (found) Page.projector.scheduleRender();
         });
-        if (cb) cb();
-      });
+      }, (path) => /\/(comments|comment_likes|content)\.json$/.test(path));
     }
 
     buildTree(rows) {
@@ -136,15 +137,15 @@
       var body = (this.reply_to ? this.reply_draft : this.draft).trim();
       if (!body || this.submitting) return false;
       if (!Page.user.canWrite()) return Page.requireXid();
-      this.submitting = true;
+      const submission = { video: this.video_id, reply: this.reply_to };
+      this.submitting = submission;
       Page.projector.scheduleRender();
-      Page.user.comment(this.video_id, body, this.reply_to, (ok) => {
+      Page.user.comment(submission.video, body, submission.reply, (ok) => {
+        if (this.submitting !== submission) return;
         this.submitting = false;
-        if (ok) {
-          this.draft = "";
-          this.reply_draft = "";
-          this.reply_to = null;
-          this.update();
+        if (ok && this.reply_to === submission.reply) {
+          if (submission.reply) this.handleCancelReply();
+          else this.draft = "";
         }
         Page.projector.scheduleRender();
       });
@@ -160,7 +161,12 @@
       var row = this.rows.find((r) => r.comment_uri === uri);
       if (row) row.likes += liked ? -1 : 1;
       Page.projector.scheduleRender();
-      var done = () => this.update();
+      var done = (ok) => {
+        if (!ok) {
+          Page.refreshQuery("comments");
+          Page.refreshQuery("mine");
+        }
+      };
       if (liked) Page.user.unlikeComment(uri, done);
       else Page.user.likeComment(uri, done);
       return false;
@@ -169,7 +175,7 @@
     handleDelete(e) {
       var id = parseInt(e.currentTarget.getAttribute("data-id"), 10);
       if (!window.confirm(_("Delete this comment?"))) return false;
-      Page.user.deleteComment(id, () => this.update());
+      Page.user.deleteComment(id);
       return false;
     }
 
@@ -228,7 +234,7 @@
           rows: "2",
           oninput: this.handleDraft,
           afterCreate: this.mountInput,
-          disabled: this.submitting
+          disabled: !!this.submitting
         }),
         h("div.comment-actions", [
           this.reply_to && key !== "root"
@@ -236,7 +242,7 @@
             : null,
           h("button.btn.btn-primary", {
             onclick: this.handleSubmit,
-            disabled: this.submitting || !value.trim()
+            disabled: !!this.submitting || !value.trim()
           }, this.submitting ? _("Posting...") : _("Comment"))
         ].filter(Boolean))
       ]);
