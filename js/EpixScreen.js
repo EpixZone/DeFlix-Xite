@@ -48,15 +48,6 @@
       this.cmd("wrapperGetState", [], (state) => {
         this.history_state = state || {};
       });
-      this.cmd("siteInfo", {}, (site_info) => {
-        this.setSiteInfo(site_info);
-        this.loadCatalog(() => {
-          this.ready = true;
-          this.route(window.location.search.replace("?", ""));
-          this.projector.replace($("#Shell"), this.renderShell);
-          this.hideLoading();
-        });
-      });
       return this.cmd("serverInfo", {}, (server_info) => {
         this.server_info = server_info;
       });
@@ -67,7 +58,9 @@
     // a film's sources or captions, which at ~1,150 films keeps the page load
     // to about 10 KB instead of over a megabyte.
     loadCatalog(cb) {
+      const request = this.index_request = {};
       this.cmd("fileGet", { "inner_path": "data/videos.json", "required": false }, (data) => {
+        if (this.index_request !== request) return;
         var parsed = null;
         try { parsed = data ? JSON.parse(data) : null; } catch (e) { parsed = null; }
         var changed = parsed && data !== this.index_data;
@@ -337,14 +330,33 @@
       return h("div.shell-root", { key: "root" }, [this.shell.render(view)]);
     }
 
+    onCloseWebsocket() {
+      this.opening = this.index_request = null;
+      clearTimeout(this.index_retry);
+      this.index_retry = null;
+    }
+
     onOpenWebsocket() {
-      // EpixFrame handles query reconnects. Refresh only the non-SQL state.
-      if (!this.ready) return;
+      // The first connection may have dropped before siteInfo or the
+      // catalogue arrived. Only the current socket can mount the shell.
+      const opening = this.opening = {};
       this.category_waiters = Object.create(null);
       this.loaded_categories = Object.create(null);
       this.catalog = {};
-      this.cmd("siteInfo", {}, (info) => this.setSiteInfo(info));
-      this.reloadCatalog();
+      this.index_request = null;
+      this.cmd("siteInfo", {}, (info) => {
+        if (opening !== this.opening) return;
+        this.setSiteInfo(info);
+        if (this.ready) return;
+        this.loadCatalog(() => {
+          this.ready = true;
+          this.route(window.location.search.replace("?", ""));
+          this.projector.replace($("#Shell"), this.renderShell);
+          this.hideLoading();
+        });
+      });
+      // EpixFrame restores active queries. Refresh only the non-SQL index.
+      if (this.ready) this.reloadCatalog();
     }
 
     onRequest(cmd, message) {

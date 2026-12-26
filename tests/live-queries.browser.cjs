@@ -10,7 +10,7 @@ let browser;
 before(async () => { browser = await chromium.launch({ executablePath: process.env.EPIX_CHROMIUM_PATH }); });
 after(async () => { if (browser) await browser.close(); });
 
-async function fixture(t, route = "") {
+async function fixture(t, route = "", interrupt = null) {
   const db = new DatabaseSync(":memory:");
   const errors = [];
   const queries = [];
@@ -47,15 +47,25 @@ async function fixture(t, route = "") {
       const info = {address:"deflix",cert_user_id:"test@xid.epix",xid_directory:"test.epix"};
       const index = {categories:[{name:"Drama",slug:"drama",count:1}],total:1};
       const media = {video:[{video_id:"one",sources:[{src:"data:,",type:"video/webm"}]}]};
+      const interrupt = ${JSON.stringify(interrupt)};
       window.push = (cmd,params) => document.querySelector("iframe").contentWindow.postMessage({cmd,params}, location.origin);
       window.notify = event => push("setSiteInfo", {...info,event});
       window.go = url => push("wrapperPopState", {state:{url}});
       addEventListener("message", async ({source,data}) => {
         const {cmd,params,id} = data;
+        if (cmd === "response" && data.result === "pong") return window.pong = true;
         if (cmd === "innerReady") return push("wrapperOpenedWebsocket");
         let result = {};
         if (cmd === "siteInfo") result = info;
         if (cmd === "fileGet") result = JSON.stringify(params.inner_path === "data/videos.json" ? index : media);
+        if (cmd === interrupt && !window.releaseStartup) {
+          result = cmd === "siteInfo" ? {address:"obsolete"} : JSON.stringify({total:99});
+          await new Promise(resolve => {
+            window.releaseStartup = resolve;
+            push("wrapperClosedWebsocket");
+            push("wrapperOpenedWebsocket");
+          });
+        }
         if (cmd === "recordSign") result = params[0];
         if (cmd === "fileWrite" && params[0].endsWith("/comments.json")) {
           await insertComment(JSON.parse(atob(params[1])).post[0]);
@@ -80,6 +90,23 @@ async function fixture(t, route = "") {
   const frame = page.frames()[1];
   await frame.locator(".shell-main").waitFor();
   return { db, frame, page, queries };
+}
+
+for (const command of ["siteInfo", "fileGet"]) {
+  test("startup recovers from a lost " + command + " and ignores its late reply", async t => {
+    const { frame, page, queries } = await fixture(t, "", command);
+    await frame.locator(".row-strip").first().waitFor();
+    // Wait until the frame has processed the obsolete response.
+    await page.evaluate(async () => {
+      await releaseStartup();
+      push("ping");
+    });
+    await page.waitForFunction(() => window.pong);
+    assert.equal(await frame.evaluate(() => Page.site_info.address), "deflix");
+    assert.equal(await frame.evaluate(() => Page.index.total), 1);
+    assert.equal(await frame.locator(".shell-main").count(), 1);
+    assert.equal(queries.length, 1, "only the new connection mounted the library");
+  });
 }
 
 test("library, search and category react to inserts, deletes and index changes", async t => {
