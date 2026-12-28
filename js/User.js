@@ -26,7 +26,8 @@
     // Called on every siteInfo: cert changes must invalidate what we cached.
     update(site_info) {
       var cert = site_info.cert_user_id || null;
-      var changed = cert !== this.cert;
+      var changed = cert !== this.cert ||
+        this.userDir() !== (site_info.xid_directory || site_info.auth_address);
       this.cert = cert;
       // Live certs read "name@xid.epix"; older ones "name@xid".
       this.cert_is_xid = cert ? /@xid(\.epix)?$/.test(cert) : false;
@@ -36,7 +37,6 @@
         this.likes = {};
         this.comment_likes = {};
         this.ratings = {};
-        if (this.cert_is_xid) this.loadMine();
       }
       if (!this.loaded.resolved) this.loaded.resolve();
       return changed;
@@ -291,35 +291,31 @@
       this.editRecord("comment_likes", comment_uri, {}, true, cb);
     }
 
-    // Load my own likes so the buttons render in the right state on first
-    // paint. Read from the DB (folded, tombstones already dropped) rather than
-    // the raw merge files.
+    // Only the watch page displays my reactions. One subscription covers
+    // all three collections and retires the previous identity's pending read.
     loadMine() {
-      var dir = this.dbDirectory();
-      Page.cmd("dbQuery", [
-        "SELECT video_like.key AS k FROM video_like LEFT JOIN json USING (json_id) WHERE json.directory = :dir",
-        { dir: dir }
-      ], (rows) => {
+      if (!this.canWrite()) return Page.stopQuery("mine");
+      const dir = this.dbDirectory();
+      Page.watchRows("mine", `
+        SELECT 'video' AS kind, video_like.key AS k, 1 AS value
+          FROM video_like JOIN json USING (json_id) WHERE json.directory = :dir
+        UNION ALL
+        SELECT 'comment', comment_like.key, 1
+          FROM comment_like JOIN json USING (json_id) WHERE json.directory = :dir
+        UNION ALL
+        SELECT 'rating', rating.key, rating.stars
+          FROM rating JOIN json USING (json_id) WHERE json.directory = :dir
+      `, { dir }, (rows) => {
         this.likes = {};
-        (rows || []).forEach((r) => { this.likes[r.k] = true; });
-        Page.projector.scheduleRender();
-      });
-      Page.cmd("dbQuery", [
-        "SELECT comment_like.key AS k FROM comment_like LEFT JOIN json USING (json_id) WHERE json.directory = :dir",
-        { dir: dir }
-      ], (rows) => {
         this.comment_likes = {};
-        (rows || []).forEach((r) => { this.comment_likes[r.k] = true; });
-        Page.projector.scheduleRender();
-      });
-      Page.cmd("dbQuery", [
-        "SELECT rating.key AS k, rating.stars AS s FROM rating LEFT JOIN json USING (json_id) WHERE json.directory = :dir",
-        { dir: dir }
-      ], (rows) => {
         this.ratings = {};
-        (rows || []).forEach((r) => { this.ratings[r.k] = r.s; });
+        for (const row of rows) {
+          if (row.kind === "video") this.likes[row.k] = true;
+          if (row.kind === "comment") this.comment_likes[row.k] = true;
+          if (row.kind === "rating") this.ratings[row.k] = row.value;
+        }
         Page.projector.scheduleRender();
-      });
+      }, (path) => path.startsWith("data/" + dir + "/"));
     }
 
     // Prompt for a xID cert. The wrapper shows the picker; the reply arrives as

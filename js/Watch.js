@@ -34,15 +34,17 @@
     }
 
     setVideo(video_id) {
-      if (this.video_id === video_id) return false;
-      this.destroyPlayer();
-      this.video_id = video_id;
-      this.video = null;
-      this.loaded = false;
-      this.missing = false;
-      this.comments.setVideo(video_id);
+      if (this.video_id !== video_id) {
+        this.destroyPlayer();
+        this.video_id = video_id;
+        this.video = null;
+        this.loaded = false;
+        this.missing = false;
+        this.comments.setVideo(video_id);
+      }
+      this.siblingSeries = null;
+      this.siblings = [];
       this.update();
-      return true;
     }
 
     destroyPlayer() {
@@ -53,7 +55,7 @@
       this.mounted_for = null;
     }
 
-    update(cb) {
+    update() {
       if (!this.video_id) return;
       var query = `
         SELECT video.*,
@@ -63,40 +65,48 @@
          (SELECT COUNT(*) FROM rating WHERE rating.key = video.video_id) AS votes
         FROM video WHERE video.video_id = :video_id
       `;
-      Page.cmd("dbQuery", [query, { video_id: this.video_id }], (res) => {
-        var rows = Page.rows(res);
+      Page.watchRows("main", query, { video_id: this.video_id }, (rows, current) => {
+        this.missing = !rows.length;
         if (rows.length) {
           this.video = new Video(rows[0]);
           if (Page.shell) Page.shell.title = this.video.title;
-          // The film's media lives in its category's catalogue file; fetch it
-          // before the player mounts, then repaint.
-          Page.loadCategory(this.video.category, () => {
-            this.loaded = true;
-            Page.projector.scheduleRender();
-          });
-          this.loadSiblings();
+          this.loadMedia(current);
         } else {
-          this.missing = true;
+          this.destroyPlayer();
+          this.video = null;
           this.loaded = true;
         }
+        this.loadSiblings();
         Page.projector.scheduleRender();
-        if (cb) cb();
       });
       this.comments.update();
+    }
+
+    loadMedia(current) {
+      const video = this.video;
+      Page.loadCategory(video.category, () => {
+        if (Page.content !== this || this.video !== video || (current && !current())) return;
+        this.loaded = true;
+        Page.projector.scheduleRender();
+      });
     }
 
     // The other episodes of this film's series, so the page can offer the next
     // one without making the viewer go back to the series.
     loadSiblings() {
-      if (!this.video || !this.video.series_id) { this.siblings = []; return; }
-      Page.cmd("dbQuery", [`
+      const series = this.video?.series_id;
+      if (series === this.siblingSeries) return;
+      this.siblingSeries = series;
+      this.siblings = [];
+      if (!series) return Page.stopQuery("siblings");
+      Page.watchRows("siblings", `
         SELECT video_id, title, episode FROM video
         WHERE series_id = :sid
         ORDER BY (episode IS NULL), episode, title COLLATE NOCASE
-      `, { sid: this.video.series_id }], (res) => {
-        this.siblings = Page.rows(res);
+      `, { sid: series }, (rows) => {
+        this.siblings = rows;
         Page.projector.scheduleRender();
-      });
+      }, (path) => path.startsWith("data/catalog/"));
     }
 
     episodeIndex() {
@@ -110,9 +120,10 @@
       if (this.submitting_rating) return false;
       this.submitting_rating = true;
       var mine = Page.user.ratings[this.video_id];
-      var done = () => {
+      var done = (ok) => {
         this.submitting_rating = false;
-        this.update();
+        if (!ok) Page.refreshQuery("mine");
+        Page.projector.scheduleRender();
       };
       // Clicking the star you already gave clears the rating.
       if (mine === n) Page.user.unrate(this.video_id, done);
@@ -218,9 +229,13 @@
       this.submitting_like = true;
       if (this.video) this.video.likes += liked ? -1 : 1;
       Page.projector.scheduleRender();
-      var done = () => {
+      var done = (ok) => {
         this.submitting_like = false;
-        this.update();
+        if (!ok && Page.content === this) {
+          Page.refreshQuery("main");
+          Page.refreshQuery("mine");
+        }
+        Page.projector.scheduleRender();
       };
       if (liked) Page.user.unlikeVideo(this.video_id, done);
       else Page.user.likeVideo(this.video_id, done);
@@ -321,7 +336,8 @@
       var liked = !!Page.user.likes[v.video_id];
       var media = v.getMedia();
       return h("div.watch", { key: "watch-" + v.video_id }, [
-        media.sources.length
+        // A catalogue refresh must never unmount the playing video.
+        this.player || media.sources.length
           ? h("div.watch-player", {
               key: "player-" + v.video_id,
               afterCreate: this.mountPlayer

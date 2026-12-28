@@ -16,10 +16,10 @@
       this.catalog = {};             // video_id -> catalog entry (sources/captions)
       this.index = { categories: [], series: [], total: 0 };
       this.series_by_id = {};
-      this.loaded_categories = {};
-      this.category_waiters = {};
+      this.loaded_categories = Object.create(null);
+      this.category_waiters = Object.create(null);
       this.xid_profiles = {};        // "name.epix" -> {name, tld, avatar, bio}
-      this.db_error = null;          // last dbQuery failure, shown in place of a view
+      this.viewQueries = new Map();
       this.xid_site = "epix1xid5nn6nkzqn8urx7ykhq5xzfncjyjzzrx0e4x";
       this.user = new User();
       this.shell = new Shell();
@@ -48,14 +48,6 @@
       this.cmd("wrapperGetState", [], (state) => {
         this.history_state = state || {};
       });
-      this.cmd("siteInfo", {}, (site_info) => {
-        this.setSiteInfo(site_info);
-        this.loadCatalog(() => {
-          this.route(window.location.search.replace("?", ""));
-          this.projector.replace($("#Shell"), this.renderShell);
-          this.hideLoading();
-        });
-      });
       return this.cmd("serverInfo", {}, (server_info) => {
         this.server_info = server_info;
       });
@@ -66,23 +58,39 @@
     // a film's sources or captions, which at ~1,150 films keeps the page load
     // to about 10 KB instead of over a megabyte.
     loadCatalog(cb) {
+      const request = this.index_request = {};
       this.cmd("fileGet", { "inner_path": "data/videos.json", "required": false }, (data) => {
+        if (this.index_request !== request) return;
         var parsed = null;
         try { parsed = data ? JSON.parse(data) : null; } catch (e) { parsed = null; }
-        this.index = parsed || { categories: [], series: [], total: 0 };
-        this.index_loaded = !!parsed;
-        this.series_by_id = {};
-        (this.index.series || []).forEach((s) => { this.series_by_id[s.series_id] = s; });
+        var changed = parsed && data !== this.index_data;
+        if (changed) {
+          this.index_data = data;
+          this.index = parsed;
+          this.index_loaded = true;
+          this.series_by_id = {};
+          (this.index.series || []).forEach((s) => { this.series_by_id[s.series_id] = s; });
+          clearTimeout(this.index_retry);
+          this.index_retry = null;
+        }
         // On a fresh clone the index may not have hit the disk yet; keep
         // asking until it does, so deep links and the library heal without
         // a manual reload.
         if (!parsed && !this.index_retry) {
           this.index_retry = setTimeout(() => {
             this.index_retry = null;
-            this.loadCatalog(() => { this.projector.scheduleRender(); });
+            this.reloadCatalog();
           }, 3000);
         }
-        if (cb) cb();
+        if (cb) cb(changed);
+      });
+    }
+
+    // The small index is a separate file. A new category or series can arrive
+    // with exactly the same SQL rows as before.
+    reloadCatalog() {
+      this.loadCatalog((changed) => {
+        if (changed) this.refreshQuery("main");
       });
     }
 
@@ -96,39 +104,86 @@
     loadCategory(name, cb) {
       var slug = this.categorySlug(name);
       if (this.loaded_categories[slug]) return cb(true);
-      if (!this.category_waiters[slug]) {
-        this.category_waiters[slug] = [];
-        this.cmd("fileGet", { "inner_path": "data/catalog/" + slug + ".json", "required": false }, (data) => {
-          var parsed = null;
-          try { parsed = data ? JSON.parse(data) : null; } catch (e) { parsed = null; }
-          (parsed && parsed.video ? parsed.video : []).forEach((entry) => {
+      if (this.category_waiters[slug]) return this.category_waiters[slug].push(cb);
+      const waiting = this.category_waiters[slug] = [cb];
+      this.cmd("fileGet", { "inner_path": "data/catalog/" + slug + ".json", "required": false }, (data) => {
+        if (waiting !== this.category_waiters[slug]) return;
+        var parsed = null;
+        try { parsed = data ? JSON.parse(data) : null; } catch (e) { parsed = null; }
+        if (Array.isArray(parsed?.video)) {
+          this.loaded_categories[slug] = parsed.video.map((entry) => {
             this.catalog[entry.video_id] = entry;
+            return entry.video_id;
           });
-          this.loaded_categories[slug] = true;
-          var waiting = this.category_waiters[slug] || [];
-          delete this.category_waiters[slug];
-          waiting.forEach((fn) => fn(!!parsed));
-        });
+        }
+        delete this.category_waiters[slug];
+        waiting.forEach((fn) => fn(!!parsed));
+      });
+    }
+
+    // Sources and captions live outside the SQL row. A catalogue may
+    // arrive after the row, or gain a film while its category is cached.
+    invalidateCategory(slug) {
+      for (const id of this.loaded_categories[slug] || []) delete this.catalog[id];
+      delete this.loaded_categories[slug];
+      delete this.category_waiters[slug];
+      if (this.content === this.watch && this.watch.video &&
+          this.categorySlug(this.watch.video.category) === slug) {
+        this.watch.loadMedia();
       }
-      this.category_waiters[slug].push(cb);
     }
 
-    // A film's media, fetching its category first if we have not seen it.
-    needVideo(video_id, category, cb) {
-      if (this.catalog[video_id]) return cb(this.catalog[video_id]);
-      if (!category) return cb(null);
-      this.loadCategory(category, () => cb(this.catalog[video_id] || null));
+    // Only the current view owns subscriptions. Replacing a filter or leaving
+    // a route retires pending reads as well as the visibility listeners.
+    watchRows(key, sql, params, render, matchesFile) {
+      this.stopQuery(key);
+      this.viewQueries.set(key, this.watchDbQuery(sql, params, (rows, current) => {
+        if (key === "main") {
+          clearTimeout(this.indexing_timer);
+          this.db_error = false;
+        }
+        render(rows, current);
+      }, {
+        matches: ({ event: [kind, path] }) => {
+          if (kind !== "file_done") return true;
+          if (matchesFile) return matchesFile(path);
+          // The index has its own refresh path. Comment likes only affect
+          // the thread, never the catalogue's per-film totals.
+          return path !== "data/videos.json" && !path.endsWith("/comment_likes.json");
+        },
+        onError: (error) => {
+          this.log("dbQuery failed:", error);
+          // Keep the last good snapshot, including a mounted player. A fresh
+          // clone may have no schema yet and no further file event to wake it.
+          if (key === "main" && !this.content.loaded) {
+            this.db_error = true;
+            this.retryIndexing();
+            this.projector.scheduleRender();
+          }
+        }
+      }));
     }
 
-    // dbQuery answers with an array of rows, or an object carrying an error
-    // when the schema is not in place yet (a fresh clone, a schema change
-    // still rebuilding). Every view goes through here so one failing query
-    // shows a message instead of throwing partway through a render.
-    rows(res) {
-      if (Array.isArray(res)) { this.db_error = null; return res; }
-      this.db_error = (res && res.error) ? String(res.error) : _("The library is still being indexed.");
-      this.log("dbQuery failed:", this.db_error);
-      return [];
+    stopQuery(key) {
+      if (key === "main") {
+        clearTimeout(this.indexing_timer);
+        this.indexing_attempts = 0;
+        this.db_error = false;
+      }
+      const watch = this.viewQueries.get(key);
+      if (watch) watch.unsubscribe();
+      this.viewQueries.delete(key);
+    }
+
+    refreshQuery(key) {
+      const watch = this.viewQueries.get(key);
+      if (watch) watch.refresh();
+    }
+
+    retryIndexing() {
+      if (++this.indexing_attempts > 100) return;
+      clearTimeout(this.indexing_timer);
+      this.indexing_timer = setTimeout(() => this.refreshQuery("main"), 3000);
     }
 
     hideLoading() {
@@ -171,6 +226,7 @@
       var cert_changed = this.user.update(site_info);
       if (!this.on_site_info.resolved) this.on_site_info.resolve();
       if (cert_changed) {
+        if (this.content === this.watch) this.user.loadMine();
         // The header shows the signed-in user's own avatar, but resolveXids
         // otherwise only ever runs for comment authors - so a user who had
         // not commented on the open page stayed a letter forever.
@@ -185,6 +241,8 @@
     }
 
     route(query) {
+      clearTimeout(this.library.search_timer);
+      for (const key of this.viewQueries.keys()) this.stopQuery(key);
       this.params = Text.queryParse(query);
       if (!this.params.urls) this.params.urls = [""];
       var target = this.params.urls[0];
@@ -192,6 +250,7 @@
       if (target === "Watch" && arg) {
         this.content = this.watch;
         this.watch.setVideo(arg);
+        this.user.loadMine();
       } else if (target === "Series" && arg) {
         this.content = this.series;
         this.watch.destroyPlayer();
@@ -215,7 +274,7 @@
       if (mode == null) mode = "push";
       url = url.replace(/.*?\?/, "");
       if (this.history_state["url"] === url) {
-        this.content.update();
+        for (const watch of this.viewQueries.values()) watch.refresh();
         return false;
       }
       this.history_state["url"] = url;
@@ -265,30 +324,54 @@
     }
 
     renderShell() {
-      return h("div.shell-root", { key: "root" }, [this.shell.render(this.content.render())]);
+      var view = this.db_error && !this.content.loaded
+        ? h("div.watch-loading", _("The library is still being indexed"))
+        : this.content.render();
+      return h("div.shell-root", { key: "root" }, [this.shell.render(view)]);
+    }
+
+    onCloseWebsocket() {
+      this.opening = this.index_request = null;
+      clearTimeout(this.index_retry);
+      this.index_retry = null;
+    }
+
+    onOpenWebsocket() {
+      // The first connection may have dropped before siteInfo or the
+      // catalogue arrived. Only the current socket can mount the shell.
+      const opening = this.opening = {};
+      this.category_waiters = Object.create(null);
+      this.loaded_categories = Object.create(null);
+      this.catalog = {};
+      this.index_request = null;
+      this.cmd("siteInfo", {}, (info) => {
+        if (opening !== this.opening) return;
+        this.setSiteInfo(info);
+        if (this.ready) return;
+        this.loadCatalog(() => {
+          this.ready = true;
+          this.route(window.location.search.replace("?", ""));
+          this.projector.replace($("#Shell"), this.renderShell);
+          this.hideLoading();
+        });
+      });
+      // EpixFrame restores active queries. Refresh only the non-SQL index.
+      if (this.ready) this.reloadCatalog();
     }
 
     onRequest(cmd, message) {
       if (cmd === "setSiteInfo") {
-        var changed = this.setSiteInfo(message.params);
-        var event = message.params.event || [];
-        if (event[0] === "file_done" || event[0] === "file_failed") {
-          // New records arrived from a peer: refresh whatever is on screen.
-          RateLimit(1500, () => this.content.update());
-        }
-        if (changed) {
-          this.user.loadMine();
-          this.content.update();
-        }
+        this.setSiteInfo(message.params);
+        if (!this.ready || !Array.isArray(message.params.event)) return;
+        const [event, path] = message.params.event;
+        if (event !== "file_done" && event !== "file_deleted") return;
+        if (event === "file_done" && path === "data/videos.json") this.reloadCatalog();
+        const category = /^data\/catalog\/([^/]+)\.json$/.exec(path);
+        if (category) this.invalidateCategory(category[1]);
       } else if (cmd === "wrapperPopState") {
-        var state = message.params.state;
-        this.route((state && state.url) || "");
-        if (state && state.scrollTop) window.scrollTo(0, state.scrollTop);
-      } else if (cmd === "wrapperOpenedWebsocket") {
-        this.cmd("siteInfo", {}, (site_info) => {
-          this.setSiteInfo(site_info);
-          this.content.update();
-        });
+        var state = this.history_state = message.params.state || {};
+        this.route(state.url || "");
+        if (state.scrollTop) window.scrollTo(0, state.scrollTop);
       }
     }
   }

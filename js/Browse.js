@@ -23,7 +23,7 @@
     }
 
     setCategory(name) {
-      if (this.category === name) return false;
+      if (this.category === name) return this.update();
       this.category = name;
       this.videos = [];
       this.loaded = false;
@@ -53,7 +53,7 @@
       }
     }
 
-    update(cb) {
+    update() {
       if (!this.category) return;
       var where = "video.category = :cat";
       var params = { cat: this.category };
@@ -74,15 +74,13 @@
         ${having}
         ORDER BY ${this.orderBy()}
       `;
-      Page.cmd("dbQuery", [query, params], (res) => {
-        var rows = Page.rows(res);
+      Page.watchRows("main", query, params, (rows) => {
         this.videos = collapseSeries(rows);
         // Films, not cards: a series folds into one card but is still twelve
         // films, and the row heading on the library says so too.
         this.total = rows.length;
         this.loaded = true;
         Page.projector.scheduleRender();
-        if (cb) cb();
       });
     }
 

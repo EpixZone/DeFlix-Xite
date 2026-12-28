@@ -9,24 +9,37 @@ This is the source for the xite at
 ## What it does
 
 - **Library page** listing every film, most liked first, with search and other
-  sort orders. Adding a film means adding an entry to `data/videos.json`; there
-  is no per-film page to write.
+  sort orders. The category catalogues supply the films.
 - **Watch page** at `?Watch/<video_id>`, rendered from the database. Permalinks
   open straight onto a film and Back returns to the library.
 - **Likes and comments** for anyone with a xID. Comments nest, replies can be
   replied to, and any comment can be liked.
 - **A reusable player** in `js/lib/EpixPlayer.js`.
 
+## Live updates
+
+DeFlix uses EpixFrame’s `watchDbQuery` for the open library, search,
+category, series or film. The landing page reads all categories in one
+query. A film has separate watches for its thread, the viewer’s reactions
+and any sibling episodes. Updates leave the player and comment drafts in
+place. Navigation retires the previous view’s subscriptions.
+
+Run `node --test tests/live-queries.browser.cjs` with Node 22.13 or later,
+Playwright and Chromium. The tests run the Xite against in-memory SQLite
+and a local wrapper fixture. No account, node or film download is required.
+
 ## Adding a film
 
 1. Put the media in `video/`, a poster in `poster/`, and any WebVTT subtitles in
    `captions/`.
-2. Add an entry to `data/videos.json`:
+2. Add an entry to the `video` array of the category file in `data/catalog/`
+   and update the category and total counts in `data/videos.json`.
 
 ```json
 {
  "video_id": "my-film",
  "title": "My Film",
+ "category": "Documentary",
  "year": 2026,
  "description": "One or two sentences.",
  "studio": "Someone",
@@ -74,7 +87,9 @@ volume and subtitle choice per video in localStorage.
 
 | File | Written by | Feeds |
 |---|---|---|
-| `data/videos.json` | the xite owner | `video` table, plus the player's sources and captions |
+| `data/videos.json` | the xite owner | Category counts and series index |
+| `data/catalog/<slug>.json` | the xite owner | `video` table, plus the player's sources and captions |
+| `data/users/<xid>/ratings.json` | each viewer | `rating` table |
 | `data/users/<xid>/comments.json` | each viewer | `comment` table |
 | `data/users/<xid>/video_likes.json` | each viewer | `video_like` table |
 | `data/users/<xid>/comment_likes.json` | each viewer | `comment_like` table |

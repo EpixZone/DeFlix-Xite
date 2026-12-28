@@ -17,23 +17,17 @@
     }
 
     setSeries(series_id) {
-      if (this.series_id === series_id) return false;
       this.series_id = series_id;
       this.info = Page.series_by_id[series_id] || null;
       this.episodes = [];
       this.loaded = false;
       this.missing = false;
-      this.retry_count = 0;
-      if (this.retry_timer) {
-        clearTimeout(this.retry_timer);
-        this.retry_timer = null;
-      }
       if (Page.shell) Page.shell.title = this.info ? this.info.name : " ";
       this.update();
       return true;
     }
 
-    update(cb) {
+    update() {
       if (!this.series_id) return;
       var query = `
         SELECT video.video_id, video.title, video.year, video.category,
@@ -48,15 +42,15 @@
         WHERE video.series_id = :sid
         ORDER BY (video.episode IS NULL), video.episode, video.title COLLATE NOCASE
       `;
-      Page.cmd("dbQuery", [query, { sid: this.series_id }], (res) => {
-        this.episodes = Page.rows(res).map((r) => new Video(r));
-        if (!this.info) this.info = Page.series_by_id[this.series_id] || null;
+      Page.watchRows("main", query, { sid: this.series_id }, (rows) => {
+        this.episodes = rows.map((r) => new Video(r));
+        this.info = Page.series_by_id[this.series_id] || null;
         // No rows is only a missing series once the index is in and does not
         // know the id either. A known id, a db error, or an index that has
         // not landed yet mean the node is still ingesting the catalogue
         // after a clone - keep the loading state and poll until it fills.
         this.missing = this.episodes.length === 0
-          && Page.index_loaded && !Page.db_error && !this.info;
+          && Page.index_loaded && !this.info;
         if (!this.info && this.episodes.length) {
           this.info = {
             name: this.episodes[0].series,
@@ -66,15 +60,8 @@
         }
         if (Page.shell && this.info) Page.shell.title = this.info.name;
         this.loaded = this.missing || this.episodes.length > 0;
-        if (!this.loaded && !this.retry_timer && (this.retry_count = (this.retry_count || 0) + 1) <= 100) {
-          var sid = this.series_id;
-          this.retry_timer = setTimeout(() => {
-            this.retry_timer = null;
-            if (this.series_id === sid) this.update();
-          }, 3000);
-        }
+        if (!this.loaded) Page.retryIndexing();
         Page.projector.scheduleRender();
-        if (cb) cb();
       });
     }
 
