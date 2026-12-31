@@ -4,193 +4,6 @@
   (global = typeof globalThis !== 'undefined' ? globalThis : global || self, factory(global.EpixFrameModule = {}));
 })(this, (function (exports) { 'use strict';
 
-  // Watch existing dbQuery results using the wrapper's scoped siteChanged events.
-  // Each subscription keeps one active read and one pending invalidation.
-  function watchDbQuery(frame, query, params, onRows, options = {}) {
-    if (typeof params === 'function') {
-      options = onRows ?? {};
-      onRows = params;
-      params = null;
-    }
-    if (typeof onRows !== 'function') throw new TypeError('Expected a row callback');
-    if (typeof query !== 'string' && typeof query !== 'function') throw new TypeError('Expected a SQL query');
-    const {
-      matches, distinct = true, interval = 300, retries = 2,
-      retryDelay = attempt => 500 * attempt,
-      timeout = 60000, onError = error => console.error('watchDbQuery', error)
-    } = options;
-
-    if (!Number.isFinite(interval) || interval < 0 || !Number.isFinite(timeout) || timeout < 0 ||
-        !Number.isSafeInteger(retries) || retries < 0) {
-      throw new RangeError('Invalid watch timing or retry count');
-    }
-
-    let stopped = false;
-    let pending = false;
-    let forced = false;
-    let nextRead = 0;
-    let scheduled;
-    let active;
-    let delivery = 0;
-    let lastRows;
-    const page = typeof document === 'undefined' ? null : document;
-
-    function report(error) {
-      try {
-        onError(error);
-      } catch (err) {
-        console.error('watchDbQuery error handler', err);
-      }
-    }
-
-    function schedule(attempt = 0, delay = 0) {
-      if (stopped || active || frame._socketClosed || page?.hidden) return;
-      if (!forced) delay = Math.max(delay, nextRead - Date.now());
-      if (delay <= 0) {
-        read(attempt);
-      } else if (scheduled == null) {
-        scheduled = setTimeout(() => {
-          scheduled = undefined;
-          schedule(attempt);
-        }, delay);
-      }
-    }
-
-    function invalidate(force = false) {
-      if (stopped) return;
-      pending = true;
-      if (force) {
-        forced = true;
-        clearTimeout(scheduled);
-        scheduled = undefined;
-      }
-      if (scheduled == null) schedule();
-    }
-
-    function read(attempt) {
-      const run = { force: forced };
-      active = run;
-      pending = forced = false;
-      nextRead = Date.now() + interval;
-      try {
-        const sql = typeof query === 'function' ? query() : query;
-        if (typeof sql !== 'string') throw new TypeError('Expected a SQL string');
-        const args = params == null ? [sql] : [sql, params];
-        if (timeout > 0) {
-          run.timer = setTimeout(() => {
-            run.cancel?.();
-            received(run, attempt, { error: 'dbQuery timed out' });
-          }, timeout);
-          run.timer?.unref?.();
-        }
-        run.cancel = frame._watchDbRead(args, rows => received(run, attempt, rows));
-      } catch (error) {
-        finish(run, error);
-      }
-    }
-
-    function retryRead(run, attempt, error) {
-      if (attempt >= retries) return finish(run, error ?? new Error('Invalid dbQuery response'));
-      active = undefined;
-      forced ||= run.force;
-      try {
-        const delay = retryDelay(attempt + 1);
-        if (!Number.isFinite(delay) || delay < 0) throw new RangeError('Invalid retry delay');
-        schedule(attempt + 1, delay);
-      } catch (err) {
-        report(err);
-      }
-    }
-
-    function received(run, attempt, rows) {
-      if (active !== run) return;
-      clearTimeout(run.timer);
-      if (!Array.isArray(rows)) return retryRead(run, attempt, rows);
-      try {
-        // Take the snapshot before the renderer annotates rows in place.
-        const snapshot = distinct ? JSON.stringify(rows) : undefined;
-        if (distinct && !run.force && lastRows === snapshot) return finish(run);
-        const version = ++delivery;
-        const result = onRows(rows, () => version === delivery);
-        const rendered = () => {
-          if (active === run) lastRows = snapshot;
-          finish(run);
-        };
-        if (typeof result?.then === 'function') {
-          // A dependent query can also lose its reply. Do not let one
-          // unfinished renderer permanently block the next notification.
-          if (timeout > 0) {
-            run.timer = setTimeout(() => finish(run, new Error('Row callback timed out')), timeout);
-            run.timer?.unref?.();
-          }
-          Promise.resolve(result).then(rendered, error => finish(run, error));
-        } else {
-          rendered();
-        }
-      } catch (error) {
-        finish(run, error);
-      }
-    }
-
-    function finish(run, error) {
-      if (active !== run) return;
-      clearTimeout(run.timer);
-      active = undefined;
-      if (error != null) {
-        ++delivery;
-        lastRows = undefined;
-        report(error);
-      }
-      if (pending) schedule();
-    }
-
-    function reset() {
-      // Retire any deferred work attached to a lost socket. Deliver the
-      // first snapshot on its replacement even when the same rows come back.
-      ++delivery;
-      lastRows = undefined;
-      clearTimeout(scheduled);
-      scheduled = undefined;
-      clearTimeout(active?.timer);
-      active?.cancel?.();
-      active = undefined;
-      nextRead = 0;
-    }
-
-    function changed(info) {
-      const [kind, path] = Array.isArray(info?.event) ? info.event : [];
-      if (kind === 'file_done') {
-        if (typeof path !== 'string' || !path.endsWith('.json')) return;
-      } else if (kind !== 'file_deleted' && kind !== 'updated' && kind !== 'site_done') {
-        return;
-      }
-      try {
-        if (!matches || matches(info)) invalidate();
-      } catch (error) {
-        report(error);
-      }
-    }
-
-    function visible() {
-      if (!page.hidden) invalidate();
-    }
-
-    const watch = { changed, invalidate, reset };
-    frame._dbWatches.add(watch);
-    page?.addEventListener?.('visibilitychange', visible);
-    invalidate();
-    return {
-      refresh() { invalidate(true); },
-      unsubscribe() {
-        if (stopped) return;
-        stopped = true;
-        reset();
-        frame._dbWatches.delete(watch);
-        page?.removeEventListener?.('visibilitychange', visible);
-      }
-    };
-  }
-
   /**
    * EpixFrame  - Unified communication library for EpixNet sites.
    *
@@ -207,28 +20,215 @@
    * @version 1.1.1
    */
 
-  // `u` (a URL) with the xite's ajax_key appended to its query, before any
-  // fragment.
-  function withKey(u, key) {
-    var hash = u.hash;
-    var bare = u.href.slice(0, u.href.length - hash.length);
-    var sep = '?';
-    if (u.search) sep = '&';
-    else if (bare.charAt(bare.length - 1) === '?') sep = '';
-    return bare + sep + 'ajax_key=' + encodeURIComponent(key) + hash;
-  }
-
-  function writesDatabase({cmd, params}) {
-    if (cmd === 'fileWrite' || cmd === 'fileDelete') {
-      let path = params;
-      if (Array.isArray(params)) path = params[0];
-      else if (typeof params === 'object') path = params?.inner_path;
-      return typeof path === 'string' && path.endsWith('.json');
-    }
-    return ['fileWriteSign', 'siteSign', 'sitePublish', 'dbReload', 'dbRebuild', 'mergerSiteDelete'].includes(cmd);
-  }
-
   class EpixFrame {
+    // Watch existing dbQuery results using the wrapper's scoped siteChanged events.
+    // Each subscription keeps one active read and one pending invalidation.
+    static #watchDbQuery(frame, query, params, onRows, options = {}) {
+      if (typeof params === 'function') {
+        options = onRows ?? {};
+        onRows = params;
+        params = null;
+      }
+      if (typeof onRows !== 'function') throw new TypeError('Expected a row callback');
+      if (typeof query !== 'string' && typeof query !== 'function') throw new TypeError('Expected a SQL query');
+      const {
+        matches, distinct = true, interval = 300, retries = 2,
+        retryDelay = attempt => 500 * attempt,
+        timeout = 60000, onError = error => console.error('watchDbQuery', error)
+      } = options;
+
+      if (!Number.isFinite(interval) || interval < 0 || !Number.isFinite(timeout) || timeout < 0 ||
+          !Number.isSafeInteger(retries) || retries < 0) {
+        throw new RangeError('Invalid watch timing or retry count');
+      }
+
+      let stopped = false;
+      let pending = false;
+      let forced = false;
+      let nextRead = 0;
+      let scheduled;
+      let active;
+      let delivery = 0;
+      let lastRows;
+      const page = typeof document === 'undefined' ? null : document;
+
+      function report(error) {
+        try {
+          onError(error);
+        } catch (err) {
+          console.error('watchDbQuery error handler', err);
+        }
+      }
+
+      function schedule(attempt = 0, delay = 0) {
+        if (stopped || active || frame._socketClosed || page?.hidden) return;
+        if (!forced) delay = Math.max(delay, nextRead - Date.now());
+        if (delay <= 0) {
+          read(attempt);
+        } else if (scheduled == null) {
+          scheduled = setTimeout(() => {
+            scheduled = undefined;
+            schedule(attempt);
+          }, delay);
+        }
+      }
+
+      function invalidate(force = false) {
+        if (stopped) return;
+        pending = true;
+        if (force) {
+          forced = true;
+          clearTimeout(scheduled);
+          scheduled = undefined;
+        }
+        if (scheduled == null) schedule();
+      }
+
+      function read(attempt) {
+        const run = { force: forced };
+        active = run;
+        pending = forced = false;
+        nextRead = Date.now() + interval;
+        try {
+          const sql = typeof query === 'function' ? query() : query;
+          if (typeof sql !== 'string') throw new TypeError('Expected a SQL string');
+          const args = params == null ? [sql] : [sql, params];
+          if (timeout > 0) {
+            run.timer = setTimeout(() => {
+              run.cancel?.();
+              received(run, attempt, { error: 'dbQuery timed out' });
+            }, timeout);
+            run.timer?.unref?.();
+          }
+          run.cancel = frame._watchDbRead(args, rows => received(run, attempt, rows));
+        } catch (error) {
+          finish(run, error);
+        }
+      }
+
+      function retryRead(run, attempt, error) {
+        if (attempt >= retries) return finish(run, error ?? new Error('Invalid dbQuery response'));
+        active = undefined;
+        forced ||= run.force;
+        try {
+          const delay = retryDelay(attempt + 1);
+          if (!Number.isFinite(delay) || delay < 0) throw new RangeError('Invalid retry delay');
+          schedule(attempt + 1, delay);
+        } catch (err) {
+          report(err);
+        }
+      }
+
+      function received(run, attempt, rows) {
+        if (active !== run) return;
+        clearTimeout(run.timer);
+        if (!Array.isArray(rows)) return retryRead(run, attempt, rows);
+        try {
+          // Take the snapshot before the renderer annotates rows in place.
+          const snapshot = distinct ? JSON.stringify(rows) : undefined;
+          if (distinct && !run.force && lastRows === snapshot) return finish(run);
+          const version = ++delivery;
+          const result = onRows(rows, () => version === delivery);
+          const rendered = () => {
+            if (active === run) lastRows = snapshot;
+            finish(run);
+          };
+          if (typeof result?.then === 'function') {
+            // A dependent query can also lose its reply. Do not let one
+            // unfinished renderer permanently block the next notification.
+            if (timeout > 0) {
+              run.timer = setTimeout(() => finish(run, new Error('Row callback timed out')), timeout);
+              run.timer?.unref?.();
+            }
+            Promise.resolve(result).then(rendered, error => finish(run, error));
+          } else {
+            rendered();
+          }
+        } catch (error) {
+          finish(run, error);
+        }
+      }
+
+      function finish(run, error) {
+        if (active !== run) return;
+        clearTimeout(run.timer);
+        active = undefined;
+        if (error != null) {
+          ++delivery;
+          lastRows = undefined;
+          report(error);
+        }
+        if (pending) schedule();
+      }
+
+      function reset() {
+        // Retire any deferred work attached to a lost socket. Deliver the
+        // first snapshot on its replacement even when the same rows come back.
+        ++delivery;
+        lastRows = undefined;
+        clearTimeout(scheduled);
+        scheduled = undefined;
+        clearTimeout(active?.timer);
+        active?.cancel?.();
+        active = undefined;
+        nextRead = 0;
+      }
+
+      function changed(info) {
+        const [kind, path] = Array.isArray(info?.event) ? info.event : [];
+        if (kind === 'file_done') {
+          if (typeof path !== 'string' || !path.endsWith('.json')) return;
+        } else if (kind !== 'file_deleted' && kind !== 'updated' && kind !== 'site_done') {
+          return;
+        }
+        try {
+          if (!matches || matches(info)) invalidate();
+        } catch (error) {
+          report(error);
+        }
+      }
+
+      function visible() {
+        if (!page.hidden) invalidate();
+      }
+
+      const watch = { changed, invalidate, reset };
+      frame._dbWatches.add(watch);
+      page?.addEventListener?.('visibilitychange', visible);
+      invalidate();
+      return {
+        refresh() { invalidate(true); },
+        unsubscribe() {
+          if (stopped) return;
+          stopped = true;
+          reset();
+          frame._dbWatches.delete(watch);
+          page?.removeEventListener?.('visibilitychange', visible);
+        }
+      };
+    }
+
+    // `u` (a URL) with the xite's ajax_key appended to its query, before any
+    // fragment.
+    static #withKey(u, key) {
+      var hash = u.hash;
+      var bare = u.href.slice(0, u.href.length - hash.length);
+      var sep = '?';
+      if (u.search) sep = '&';
+      else if (bare.charAt(bare.length - 1) === '?') sep = '';
+      return bare + sep + 'ajax_key=' + encodeURIComponent(key) + hash;
+    }
+
+    static #writesDatabase({cmd, params}) {
+      if (cmd === 'fileWrite' || cmd === 'fileDelete') {
+        let path = params;
+        if (Array.isArray(params)) path = params[0];
+        else if (typeof params === 'object') path = params?.inner_path;
+        return typeof path === 'string' && path.endsWith('.json');
+      }
+      return ['fileWriteSign', 'siteSign', 'sitePublish', 'dbReload', 'dbRebuild', 'mergerSiteDelete'].includes(cmd);
+    }
+
     _target = null;
     _nextId = 1;
     _waitingCb = {};
@@ -510,7 +510,7 @@
 
     /** Subscribe to local query results until the returned handle is unsubscribed. */
     watchDbQuery(query, params, onRows, options) {
-      return watchDbQuery(this, query, params, onRows, options);
+      return EpixFrame.#watchDbQuery(this, query, params, onRows, options);
     }
 
     // Use the instance's cmd override, including any row filters it applies.
@@ -753,7 +753,7 @@
           if (u) {
             const key = getKey();
             if (key != null) {
-              args[1] = withKey(u, key);
+              args[1] = EpixFrame.#withKey(u, key);
             } else if (args.length < 3 || args[2] !== false) {
               // Async request before the key arrived: replay it once it does.
               this._epixDeferred = { open: args, url: u, headers: [] };
@@ -782,7 +782,7 @@
             if (this._epixDeferred !== deferred) return; // aborted or reopened
             this._epixDeferred = null;
             var openArgs = deferred.open.slice();
-            if (key != null) openArgs[1] = withKey(deferred.url, key);
+            if (key != null) openArgs[1] = EpixFrame.#withKey(deferred.url, key);
             realOpen.apply(this, openArgs);
             for (var header of deferred.headers) {
               realSetRequestHeader.apply(this, header);
@@ -813,7 +813,7 @@
           if (!u) return realFetch.apply(window, args);
           return keyReady.then(function (key) {
             if (key != null) {
-              var keyed = withKey(u, key);
+              var keyed = EpixFrame.#withKey(u, key);
               args[0] = isRequest ? new Request(keyed, input) : keyed;
             }
             return realFetch.apply(window, args);
@@ -961,7 +961,7 @@
       if (cb || resolve) {
         const entry = cb ? { cb } : { resolve, reject };
         // The writer is excluded from its own file_done and file_deleted.
-        if (writesDatabase(message)) entry.writesDb = true;
+        if (EpixFrame.#writesDatabase(message)) entry.writesDb = true;
         this._waitingCb[message.id] = entry;
       }
     }
