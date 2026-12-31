@@ -854,7 +854,7 @@
       i = j;
     }
     var d = this.video.duration;
-    if (d && isFinite(d)) {
+    if (d && Number.isFinite(d)) {
       ctx.fillStyle = "#fff";
       ctx.fillRect(Math.min(w - 2, Math.round(this.video.currentTime / d * w)), 0, 2, hgt);
     }
