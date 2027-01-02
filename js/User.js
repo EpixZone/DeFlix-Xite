@@ -226,7 +226,11 @@
         });
         if (!orig) { if (cb) cb(false); return; }
         var record = {};
-        var skip = { author: 1, sign: 1, clock: 1, supersedes: 1, deleted: 1, post_id: 1 };
+        // Only the node may set the signing context and proof for the new version.
+        const skip = {
+          author: 1, sign: 1, ctx: 1, epix_record_proof: 1,
+          clock: 1, supersedes: 1, deleted: 1, post_id: 1
+        };
         for (var k in orig) if (!skip[k]) record[k] = orig[k];
         record["clock"] = Math.max(maxClock + 1, Date.now());
         record["supersedes"] = maxClock;
@@ -234,7 +238,9 @@
         if (deleted === true) {
           record["body"] = "";
         } else {
-          for (var c in changes) if (changes[c] !== undefined) record[c] = changes[c];
+          for (const [field, value] of Object.entries(changes ?? {})) {
+            if (!skip[field] && value !== undefined) record[field] = value;
+          }
         }
         Page.cmd("recordSign", [record], (signed) => {
           if (!signed || signed.error) { if (cb) cb(false); return; }
